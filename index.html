@@ -53,6 +53,7 @@
       padding: 0.6rem;
     }
     textarea { min-height: 8rem; resize: vertical; }
+    textarea.short { min-height: 4rem; }
     select { font-family: inherit; }
     .field { margin-bottom: 1.25rem; }
     .output {
@@ -81,6 +82,15 @@
       cursor: pointer;
     }
     button:hover { background: var(--border); }
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.25rem 0.9rem;
+      margin-top: 0.4rem;
+      font-size: 0.8rem;
+    }
+    .links:empty { display: none; }
+    .links a { color: inherit; }
     .loaded-at {
       font-size: 0.7rem;
       color: var(--muted);
@@ -156,6 +166,37 @@
     </div>
 
     <div class="meta" id="radix-error"></div>
+
+    <hr style="border: none; border-top: 1px solid var(--border); margin: 2rem 0;">
+
+    <h1>Unicode converter</h1>
+
+    <div class="field">
+      <label for="unicode-encoding">Encoding (escape format)</label>
+      <select id="unicode-encoding">
+        <option value="utf-8">UTF-8</option>
+        <option value="utf-16" selected>UTF-16</option>
+        <option value="utf-32">UTF-32</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="unicode-text">Text</label>
+      <textarea id="unicode-text" class="short" spellcheck="false" placeholder="e.g. あ😀"></textarea>
+    </div>
+
+    <div class="field">
+      <label for="unicode-codepoint">Code points (U+XXXX)</label>
+      <input type="text" id="unicode-codepoint" spellcheck="false" placeholder="e.g. U+3042 U+1F600">
+      <div class="links" id="unicode-links"></div>
+    </div>
+
+    <div class="field">
+      <label for="unicode-escape" id="unicode-escape-label"></label>
+      <input type="text" id="unicode-escape" spellcheck="false">
+    </div>
+
+    <div class="meta" id="unicode-error"></div>
   </main>
 
   <script>
@@ -412,6 +453,138 @@
       }
       return negative ? -result : result;
     }
+
+    function textToCodePoints(text) {
+      return Array.from(text, (ch) =>
+        `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`
+      ).join(" ");
+    }
+
+    const UNICODE_UTILITY_URL = "https://util.unicode.org/UnicodeJsps/character.jsp";
+    const MAX_UNICODE_LINKS = 100;
+    const unicodeLinksEl = document.getElementById("unicode-links");
+
+    // Shows one link per distinct character, in order of first appearance.
+    function renderUnicodeLinks(text) {
+      const chars = [...new Set(text)];
+      const items = chars.slice(0, MAX_UNICODE_LINKS).map((ch) => {
+        const item = document.createElement("a");
+        const codePoint = textToCodePoints(ch);
+        // Omit the glyph for control, separator, combining and unassigned characters.
+        const glyph = /[\p{C}\p{Z}\p{M}]/u.test(ch) ? "" : `${ch} `;
+        item.textContent = `${glyph}${codePoint}`;
+        item.href = `${UNICODE_UTILITY_URL}?a=${codePoint.slice(2)}`;
+        item.target = "_blank";
+        item.rel = "noopener noreferrer";
+        return item;
+      });
+      if (chars.length > MAX_UNICODE_LINKS) {
+        items.push(`+${chars.length - MAX_UNICODE_LINKS} more`);
+      }
+      unicodeLinksEl.replaceChildren(...items);
+    }
+
+    // Accepts "U+3042", "0x3042" or bare "3042", separated by spaces or commas.
+    function codePointsToText(raw) {
+      return raw.split(/[\s,]+/).filter(Boolean).map((token) => {
+        const match = /^(?:U\+|0x)?([0-9a-f]+)$/i.exec(token);
+        const codePoint = match ? parseInt(match[1], 16) : NaN;
+        if (!(codePoint <= 0x10ffff)) throw new Error(`invalid code point "${token}"`);
+        return String.fromCodePoint(codePoint);
+      }).join("");
+    }
+
+    const toHex = (n, length) => n.toString(16).padStart(length, "0");
+
+    // Each encoder turns one character (code point) into its escaped code units.
+    const unicodeEncodings = {
+      "utf-8": {
+        format: "\\xXX",
+        escapeChar: (ch) =>
+          Array.from(new TextEncoder().encode(ch), (byte) => `\\x${toHex(byte, 2)}`).join(""),
+      },
+      "utf-16": {
+        format: "\\uXXXX",
+        escapeChar: (ch) =>
+          ch.split("").map((unit) => `\\u${toHex(unit.charCodeAt(0), 4)}`).join(""),
+      },
+      "utf-32": {
+        format: "\\UXXXXXXXX",
+        escapeChar: (ch) => `\\U${toHex(ch.codePointAt(0), 8)}`,
+      },
+    };
+
+    const unicodeEncodingEl = document.getElementById("unicode-encoding");
+    const unicodeEscapeEl = document.getElementById("unicode-escape");
+    const unicodeEscapeLabelEl = document.getElementById("unicode-escape-label");
+    const unicodeErrorEl = document.getElementById("unicode-error");
+
+    // Keeps printable ASCII as is, but escapes backslashes so the result round-trips.
+    function textToEscape(text) {
+      const { escapeChar } = unicodeEncodings[unicodeEncodingEl.value];
+      return text.replace(/[^\x20-\x5b\x5d-\x7e]/gu, escapeChar);
+    }
+
+    // Accepts every escape format regardless of the selected encoding:
+    // \xXX (UTF-8 bytes), \uXXXX (UTF-16 code unit), \u{X...} and \UXXXXXXXX (code point).
+    function escapeToText(raw) {
+      const pattern =
+        /((?:\\x[0-9a-fA-F]{2})+)|\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\[xuU]/g;
+      return raw.replace(pattern, (match, bytes, braced, unit, full) => {
+        if (bytes) {
+          const values = bytes.slice(2).split("\\x").map((hex) => parseInt(hex, 16));
+          try {
+            return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+              .decode(Uint8Array.from(values));
+          } catch {
+            throw new Error(`invalid UTF-8 byte sequence "${match}"`);
+          }
+        }
+        const codePoint = parseInt(braced ?? unit ?? full, 16);
+        if (!(codePoint <= 0x10ffff)) throw new Error(`invalid Unicode escape "${match}"`);
+        return String.fromCodePoint(codePoint);
+      });
+    }
+
+    const unicodeFields = [
+      { el: document.getElementById("unicode-text"), decode: (s) => s, encode: (s) => s },
+      { el: document.getElementById("unicode-codepoint"), decode: codePointsToText, encode: textToCodePoints },
+      { el: unicodeEscapeEl, decode: escapeToText, encode: textToEscape },
+    ];
+
+    // Last valid text, kept separately because textareas normalize line breaks.
+    let unicodeText = "";
+
+    function setUnicodeText(text, exclude) {
+      unicodeText = text;
+      for (const field of unicodeFields) {
+        if (field !== exclude) field.el.value = field.encode(text);
+      }
+      renderUnicodeLinks(text);
+      unicodeErrorEl.textContent = "";
+      unicodeErrorEl.classList.remove("error");
+    }
+
+    for (const field of unicodeFields) {
+      field.el.addEventListener("input", () => {
+        try {
+          setUnicodeText(field.decode(field.el.value), field);
+        } catch (e) {
+          unicodeErrorEl.textContent = `Error: ${e.message}`;
+          unicodeErrorEl.classList.add("error");
+        }
+      });
+    }
+
+    function updateUnicodeEncoding() {
+      const { format } = unicodeEncodings[unicodeEncodingEl.value];
+      unicodeEscapeLabelEl.textContent = `Unicode escape (${format})`;
+      unicodeEscapeEl.placeholder = `e.g. ${textToEscape("あ😀")}`;
+      setUnicodeText(unicodeText);
+    }
+
+    unicodeEncodingEl.addEventListener("change", updateUnicodeEncoding);
+    updateUnicodeEncoding();
   </script>
 </body>
 </html>
